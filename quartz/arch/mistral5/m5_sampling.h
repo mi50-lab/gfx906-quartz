@@ -120,7 +120,7 @@ struct sampling {
         return reinterpret_cast<float2 *>(k.index_ids);
     }
 
-    // Queue every row on both cards before reading any of them back.
+    // Queue every row on all cards before reading any of them back.
     struct topk_row {
         const float * logits[QZ_NC];
         float2 * out[QZ_NC];

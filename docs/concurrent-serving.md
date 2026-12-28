@@ -7,7 +7,7 @@ Qwen3.8, Inkling, Qwen4 and NemoChonk.
   Qwen3.8, up to 8 on Inkling, up to 8 on Qwen4. A new request joins a running batch
   between its rounds, and its prefill runs in pieces between those rounds, so the running
   streams keep decoding. Image requests batch too.
-- **NemoChonk** pairs two text requests on two cards. The pair stays fixed.
+- **NemoChonk** pairs two text requests on two or four physical cards. The pair stays fixed.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
   turns, so its next turn does not prefill again.
 - **No time slices.** Requests run FIFO: a request keeps running until it ends. With all
@@ -15,7 +15,7 @@ Qwen3.8, Inkling, Qwen4 and NemoChonk.
 
 ## The queue
 
-`core/sched.h` is model agnostic. One engine thread per model owns both cards and runs
+`core/sched.h` is model agnostic. One engine thread per model owns the cards and runs
 the requests. The C API submits a request and waits for it (`qz_submit`, `qz_wait`,
 `qz_abort_id` in `capi.h`); the old blocking calls are a submit plus a wait. The server
 runs one thread per HTTP request, each blocked in its own wait, and a client that
@@ -232,9 +232,10 @@ is loaded. The round takes any stream count, one included.
 
 ### NemoChonk
 
-`arch/mistral5/m5_batch.h`. On two cards, with the sequence store and page pool on,
-two text requests share a decode step. Greedy streams and streams with a supported
-sampler chain can mix. Each prefill picks its stream's first token.
+`arch/mistral5/m5_batch.h`. On two or four physical cards, with the sequence
+store and page pool on, two text requests share a decode step. Greedy streams
+and streams with a supported sampler chain can mix. Each prefill picks its
+stream's first token.
 The first request moves into the mid-chunk snapshot buffers and decodes one token
 before each piece of the second prefill (`QZ_M5_PF_SUB`, 1024 rows). Chunk ends and
 their snapshots stay in place. Once the first stream ends, the rest of the prefill
@@ -246,7 +247,7 @@ rows run attention together through their own page tables and join heads in one
 exchange, even when only one row is sparse.
 
 Greedy rows keep the cards' winner. Each sampled row uses its own top-k candidates,
-chain and seed. Both cards select candidates for all sampled rows before the host
+chain and seed. All cards select candidates for all sampled rows before the host
 reads any back. As in solo decode, the key uses the absolute position of the token
 being picked. A request keeps its seed across yields, including one the server
 chose when the client supplied none.
@@ -345,6 +346,10 @@ else running), and the other request pauses for at most 0.55 s. Two long prompts
 (104,806 and 70,286 tokens) are not faster as a pair: 90 s against 86 s one after the
 other.
 
+On four MI50s (`make tp4`, 150 W per card, `QZ_LINK=p2p`, MTP on), two requests of 512
+tokens at once go from 207 to 264 tokens/s together, and one alone from 212 to 211
+(three runs each).
+
 ## Logs
 
 `QZ_SCHED_LOG=1` prints one `qz_sched:` line per prefill, stop for a joiner, resume, batch,
@@ -364,7 +369,7 @@ NemoChonk labels the batch `mistral5 greedy`, `mistral5 1 sampled` or `mistral5 
 - Qwen3.8's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.
-- On NemoChonk, image requests and all requests on four cards or virtual cards run alone.
+- On NemoChonk, image requests and all requests on virtual cards run alone.
   A third request waits until one of the two is done. Only the first request
   can take a mid-chunk snapshot. If the older stream runs out of KV pages,
   it can wait until the younger one finishes decoding alone.

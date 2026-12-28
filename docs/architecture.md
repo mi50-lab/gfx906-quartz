@@ -254,7 +254,7 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
 `arch/mistral5/` (`nemochonk`) has its own engine on the same request path: 32 recurrent
 layers, 8 sparse attention layers and an MTP block, with Q8_0 dense weights and MXFP4
 experts. Like Qwen4 it decodes with one persistent kernel per card, drafts one token per
-round with MTP and keeps conversations in the sequence store. On two cards it can pair
+round with MTP and keeps conversations in the sequence store. On two or four physical cards it can pair
 two text requests, greedy or sampled ([concurrent serving](concurrent-serving.md#nemochonk)).
 With `--mmproj`, the encoder (`m5_vision.h`) splits attention heads and feed-forward columns
 evenly across two or four cards. It combines partial sums after attention and again after the

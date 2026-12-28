@@ -199,24 +199,24 @@ struct batch_check : cycle_check {
             k.on();
             ties[k.rank] = read(k.ties, NL*sizeof(*k.ties));
         }
-        for (int t : {0,1}) for (int c : {0,1}) capture(t, c, before[t][c]);
+        for (int t : {0,1}) for (int c = 0; c < QZ_NC; ++c) capture(t, c, before[t][c]);
         for (int t : {0,1}) {
             clear();
             step.run(expected, t);
-            for (int c : {0,1}) {
+            for (int c = 0; c < QZ_NC; ++c) {
                 auto & f = after[t][c];
                 capture(t, c, f);
                 f.push_back(read(batch_view(step.e.card[c])->logits, LOCAL_VOCAB*sizeof(float)));
             }
         }
-        for (int t : {0,1}) for (int c : {0,1}) {
+        for (int t : {0,1}) for (int c = 0; c < QZ_NC; ++c) {
             int j = 0;
             visit(t, c, [&](int, const char *, void * p, size_t) { restore(p, before[t][c][j++]); });
             if (!t) restore(step.e.card[c].ties, ties[c]);
         }
         clear();
         step.run(picks);
-        for (int t : {0,1}) for (int c : {0,1}) {
+        for (int t : {0,1}) for (int c = 0; c < QZ_NC; ++c) {
             int j = 0;
             auto match = [&](int i, const char * name, void * p, size_t n) {
                 const std::string label = "batch row " + std::to_string(t) + " " + name;

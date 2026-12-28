@@ -195,7 +195,6 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
     };
     auto run = [&](int a, int b, bool last, bool stage, int mid) {
         map_rows(mapped, a); // reserve the whole prompt before the other stream grows
-#if QZ_NC == 2
         // Only the second enter splits. Its pieces carry unfinished WY
         // groups like chunks, but only the original end can flush or stage.
         while (paired && !paired->end) {
@@ -207,7 +206,6 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
             piece(a, a+rows, false, false, -1);
             a += rows;
         }
-#endif
         piece(a, b, last, stage, mid);
     };
     qz_pcache::hooks h;
@@ -249,9 +247,7 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
         return 0;
     };
     try {
-#if QZ_NC == 2
         if (paired) cut = -1;
-#endif
         const int start = prefix.prefill(prompt, n, keys, -1, chunk, n-1-cut, h);
         if (start < 0) return -1;
         st.n_cached = start;
