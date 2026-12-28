@@ -91,9 +91,9 @@ What a sequence carries differs per model:
 - **Restore points.** Besides its claim (the whole history), an entry can restore at
   the end of its prompt, for a regenerate or a template that drops old reasoning, and at
   the end of the messages it shares with its siblings. An entry that replaces another
-  keeps the old one's points where it has none of its own: a stream that leaves a batch
-  has no prefix-cache snapshots to take them from, so without this a regenerate of a
-  request that ended in a batch prefilled its whole prompt again.
+  keeps the old one's points where it has none of its own. NemoChonk also keeps
+  each stream's available prompt-end and shared-prefix snapshots in host memory
+  during the pair and saves them with the stream when it parks.
 
 ## Batched decode
 
@@ -333,6 +333,18 @@ drafts, 33 ms for 8 single rows, plus 2-4 ms of drafting, and with 8 streams no 
 left for drafts. Wide rounds give each of 8 streams about 6 rows, which pays on code,
 where drafts are accepted; essays accept few drafts, so they gain little.
 
+NemoChonk ran on two MI50s at 150 W per card with `QZ_LINK=p2p` and MTP on, over
+12 everyday questions (22,418 tokens), three runs each. One request at a time gives
+182.2 tokens/s, against 182.7 before pairing was added. Two at a time give 228.6
+tokens/s together, against 182.9 when each waits for the other. The pair itself does
+not draft: with `QZ_M5_MTP=0` the two figures are 228.6 and 141.6 (one run each). A
+short question gets its first token after 0.08 s while the other request is writing,
+which pauses for at most 0.04 s. With longer prompts the first token takes 1.0 s for
+1,741 tokens, 4.3 s for 7,918 and 9.3 s for 17,404 (0.9, 3.5 and 7.8 s with nothing
+else running), and the other request pauses for at most 0.55 s. Two long prompts
+(104,806 and 70,286 tokens) are not faster as a pair: 90 s against 86 s one after the
+other.
+
 ## Logs
 
 `QZ_SCHED_LOG=1` prints one `qz_sched:` line per prefill, stop for a joiner, resume, batch,
@@ -352,7 +364,7 @@ NemoChonk labels the batch `mistral5 greedy`, `mistral5 1 sampled` or `mistral5 
 - Qwen3.8's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.
-- On NemoChonk, image requests and all requests on four cards run alone.
-  A third request waits for the pair to finish its batch. Only the first request
+- On NemoChonk, image requests and all requests on four cards or virtual cards run alone.
+  A third request waits until one of the two is done. Only the first request
   can take a mid-chunk snapshot. If the older stream runs out of KV pages,
   it can wait until the younger one finishes decoding alone.

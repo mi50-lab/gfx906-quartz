@@ -268,6 +268,9 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
             }
             e.sync();
         } else run(n-1, n, true, false, -1);
+        // A resumed hand-off has consumed its temporary decode snapshot.
+        // Otherwise the next swap saves that point over the original prompt.
+        if (req_emitted && res.y_prev == n-1) prefix.forget_past(n-req_emitted-1);
         seq.live_rows = n;
         return next;
     } catch (const prefill_chunk::cancelled &) {

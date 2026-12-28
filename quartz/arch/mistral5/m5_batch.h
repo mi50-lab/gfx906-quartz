@@ -268,6 +268,42 @@ inline void context::decode_batch(qz_req * const * rs, int n) {
     int held = 0;
     bool full = false;
     ops.no_pages = [&] { return full; };
+    // Keep the prompt end and shared head in their pinned slots until
+    // leave. The live state has already consumed the last prompt row,
+    // and a resume's deepest slot can be inside the generated answer.
+    // An early park would also share the stream's writable KV page.
+    using slot = qz_pcache::slot;
+    std::vector<slot> points[2];
+    auto keep = [&](batch_stream & b) {
+        auto & saved = points[b.staged];
+        const int end = b.r->n_prompt0-1;
+        for (auto it = prefix.slots.begin(); it != prefix.slots.end();) {
+            if (it->pos > 0 && (it->pos == end || (it->pos == prefix.head && it->pos < end))) {
+                saved.push_back(std::move(*it));
+                it = prefix.slots.erase(it);
+            } else ++it;
+        }
+    };
+    // The first stream owns the suffix now. Keep the common prefix
+    // resident for the second enter, including any reserved snapshots
+    // it can reuse. The two streams may outlive each other.
+    auto share = [&](const qz_req & r) {
+        const int common = std::mismatch(prefix.keys.begin(), prefix.keys.end(),
+                                         r.prompt.begin(), r.prompt.end()).first - prefix.keys.begin();
+        prefix.keys.resize(common);
+        prefix.forget_past(common-1);
+        for (const auto & sn : points[1]) if (sn.pos < common) {
+            prefix.settle();
+            auto * dst = prefix.pick(sn.pos);
+            seq.parallel_cards([&](int c) {
+                for (size_t j = 0; j < prefix.blobs.size(); ++j)
+                    memcpy(dst->host[c][j], sn.host[c][j], prefix.blobs[j].bytes);
+            });
+            dst->pos = sn.pos;
+            dst->owner = sn.owner;
+            dst->use = ++prefix.clock;
+        }
+    };
     auto check_grid = [](int blocks) {
         if (blocks <= (CHANNELS+CYCLE_THREADS-1)/CYCLE_THREADS)
             throw std::runtime_error("batch grid too small for GDP");
@@ -287,14 +323,27 @@ inline void context::decode_batch(qz_req * const * rs, int n) {
         }
         if (full) return false;
         if (paired && paired->end) batch_tick(); // complete a stream that ended on its first pick
+        if (paired) share(r);
         // Our prefill picks the first token, even on a resume. Use the
         // scheduler's generate callback to pass the request's sampler.
         r.rc = sched.generate(r);
+        // A disconnected joiner still owns its last completed chunk.
+        if (!r.rc && r.st.stop == 2 && res.req == r.id) {
+            auto * sn = prefix.match(prefix.keys, int(prefix.keys.size()));
+            if (sn && sn->pos > 0) {
+                prefix.settle();
+                seq.cur_req = r.id;
+                seq.cur_pf = false;
+                seq.min_rows = 1;
+                seq.save_slot(prefix.keys, prefix.owner, qz_seq_store::HINT_ABORT, 0, *sn, prefix.blobs);
+            }
+        }
         if (r.rc || r.st.stop) { b.stop = r.st.stop; return false; }
         b.n_cached = r.st.n_cached;
         b.pos = r.n_prompt;
         b.anchor = first_token;
         b.staged = j == 0;
+        keep(b);
         step.draws[b.staged] = std::move(first_draws);
         b.tab = seq.tab;
         for (int p : b.tab) if (p >= 0) { ++seq.ref[p]; ++held; }
@@ -402,6 +451,22 @@ inline void context::decode_batch(qz_req * const * rs, int n) {
                                        claim == b.pos, b.tab,
                                        [&](int c, void * dst) { b.save(e.card[c], dst); });
         if (pending) b.gen.pop_back();
+        if (saved) {
+            // insert appends the park. Its block already has room for
+            // both points, in the same blob order as store_init.
+            auto & x = seq.entries.back();
+            for (const auto & sn : points[b.staged]) {
+                const bool end = sn.pos == r.n_prompt0-1;
+                (end ? x.pos2 : x.pos3) = sn.pos;
+                seq.parallel_cards([&](int c) {
+                    auto p = static_cast<char *>(end ? seq.entry_blob2(x, c) : seq.entry_blob3(x, c));
+                    for (size_t j = 0; j < prefix.blobs.size(); ++j) {
+                        memcpy(p, sn.host[c][j], prefix.blobs[j].bytes);
+                        p += prefix.blobs[j].bytes;
+                    }
+                });
+            }
+        }
         // A resume must be exact. Recomputing decode rows in prefill
         // can change the next pick at a near tie.
         if (!saved && b.stop == 5) {
@@ -432,6 +497,12 @@ inline void context::decode_batch(qz_req * const * rs, int n) {
             if (rs[i]->st.stop == 2 || (b && b->stop == 2)) { rs[i]->rc = 0; rs[i]->st.stop = 2; }
             else rs[i]->rc = rs[i]->st.stop = -1;
         }
+    }
+    // Return all buffers, including on failure. Only the hand-off's
+    // slots still describe the live page table.
+    for (int i : {0, 1}) for (auto & sn : points[i]) {
+        if (!step.b[i] || !step.b[i]->hand) sn.pos = -1;
+        prefix.slots.push_back(std::move(sn));
     }
     paired = nullptr;
     batching = false;
