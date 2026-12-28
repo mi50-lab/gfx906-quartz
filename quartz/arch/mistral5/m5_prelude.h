@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "arch.h"
+#include "core/batch.h"
 #include "gguf.h"
 #include "core/cards.h"
 #include "core/nc.h"

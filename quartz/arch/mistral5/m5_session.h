@@ -154,6 +154,7 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
     const int chunk = e.chunk_limit;
     if (!req_slice) res.y_prev = -1;
     win.init(n, max_new, 0, max_ctx());
+    if (enter_abort) win.wend = n; // private through the first pick, then grow by page
     qz_seq_begin(seq, prefix, swap_hk, res, keys, req_id);
     // Discard the superseded suffix before a host load can need the
     // entire pool. Keep the page straddling the divergence for COW.
@@ -165,7 +166,7 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
     st.n_cached = pre ? pre->pos : 0;
     bool mapped = false, staged = false;
     int carry = 0, next = -1;
-    auto interrupted = [&] { return aborted || yield_flag.load(); };
+    auto interrupted = [&] { return aborted || (enter_abort && *enter_abort) || yield_flag.load(); };
     auto piece = [&](int a, int b, bool last, bool stage, int mid) {
         // A decode-end claim is the emitted token that was never fed.
         // Recompute it with the sequential cycle, including when a new
@@ -193,7 +194,20 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
         if (!last || stage) set_carry(carry);
     };
     auto run = [&](int a, int b, bool last, bool stage, int mid) {
-        map_rows(mapped, a);
+        map_rows(mapped, a); // reserve the whole prompt before the other stream grows
+#if QZ_NC == 2
+        // Only the second enter splits. Its pieces carry unfinished WY
+        // groups like chunks, but only the original end can flush or stage.
+        while (paired && !paired->end) {
+            if (interrupted()) throw prefill_chunk::cancelled{};
+            if (!prefill_tick(a) || paired->end) break;
+            static const int sub = qz_env_int("QZ_M5_PF_SUB", 1024);
+            const int rows = sub ? std::max(64, sub/64*64) : chunk;
+            if (b-a <= rows) break;
+            piece(a, a+rows, false, false, -1);
+            a += rows;
+        }
+#endif
         piece(a, b, last, stage, mid);
     };
     qz_pcache::hooks h;
@@ -235,6 +249,9 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
         return 0;
     };
     try {
+#if QZ_NC == 2
+        if (paired) cut = -1;
+#endif
         const int start = prefix.prefill(prompt, n, keys, -1, chunk, n-1-cut, h);
         if (start < 0) return -1;
         st.n_cached = start;

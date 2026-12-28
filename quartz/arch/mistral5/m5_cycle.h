@@ -154,7 +154,7 @@ union alignas(16) cycle_shared {
     flash_sm<T> fl;
 };
 
-template<int T = 1>
+template<int T = 1, bool Profile = true>
 struct cycle_grid {
     static_assert(T == 1 || T == 2);
     const cycle_args & a;
@@ -178,7 +178,8 @@ struct cycle_grid {
     __device__ __forceinline__ void bar([[maybe_unused]] phase kind = phase::dense,
                                         [[maybe_unused]] uint64_t bytes = 0) {
 #ifdef QZ_M5_CYCLE_PROFILE
-        auto & stamp = (draft ? draft_times : cycle_times).points[generation-a.pos*BARRIER_STRIDE];
+        if constexpr (!Profile) return qz_grid_barrier(&a.control[0].barrier, ++generation);
+        auto & stamp = (draft ? draft_times : cycle_times).points[generation % BARRIER_STRIDE];
         asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
         __syncthreads();
         if (!threadIdx.x) stamp.arrive[blockIdx.x] = __builtin_amdgcn_s_memrealtime();
@@ -599,7 +600,8 @@ struct cycle_grid {
         }
     }
 
-    __device__ __forceinline__ void gdp(const ref_layer & l) {
+    template<bool Batch>
+    __device__ __forceinline__ void gdp(const ref_layer & l, const ref_layer * other) {
         static_assert(order::cpu<order::conv, order::state_dot>);
         cycle_stage<D>(sh.sm, p.b, tx);
         // Unified dispatch across all 6 projections (q, k, v, alpha, beta, gate)
@@ -648,6 +650,8 @@ struct cycle_grid {
                 #pragma unroll
                 for (int t = 0; t < T; ++t) {
                     auto & r = p.b[t];
+                    if constexpr (Batch) if (t)
+                        for (int k = 0; k < CONV-1; ++k) history[k] = other->history[k*CHANNELS+j];
                     float sum = 0;
                     for (int k = 0; k < CONV-1; ++k) sum += history[k]*filter[k];
                     sum += r.qkv[j]*filter[CONV-1];
@@ -656,7 +660,8 @@ struct cycle_grid {
                     else r.mixed[j] = m;
                     for (int k = 0; k < CONV-2; ++k) history[k] = history[k+1];
                     history[CONV-2] = r.qkv[j];
-                    float * dst = t ? verify.rollback+verify_storage::ns+(l.history-verify.history) : l.history;
+                    float * dst = t ? (Batch ? other->history : verify.rollback+verify_storage::ns+(l.history-verify.history))
+                                    : l.history;
                     for (int k = 0; k < CONV-1; ++k) dst[k*CHANNELS+j] = history[k];
                 }
             }
@@ -720,6 +725,8 @@ struct cycle_grid {
             #pragma unroll
             for (int t = 0; t < T; ++t) {
                 auto & r = p.b[t];
+                if constexpr (Batch) if (t)
+                    for (int j = 0; j < 4; ++j) z[j] = qz_gp(other->state + v*STATE)[lane+32*j];
                 for (int j = 0; j < 4; ++j) z[j] *= alpha[t];
                 for (int u = 0; u <= R; ++u) {
                     float dot = 0;
@@ -742,7 +749,7 @@ struct cycle_grid {
                         for (int j = 0; j < 4; ++j) z[j] = fmaf(vec[t][u][j], delta, z[j]);
                     }
                 }
-                float * dst = t ? verify.rollback+(col-verify.state) : col;
+                float * dst = t ? (Batch ? other->state + v*STATE : verify.rollback+(col-verify.state)) : col;
                 for (int j = 0; j < 4; ++j) qz_gp(dst)[lane+32*j] = z[j];
             }
         }
@@ -1046,13 +1053,20 @@ struct cycle_grid {
         pair1(a.w, b.w, dst + 12);
     }
 
+    template<bool Batch>
+    __device__ bool any_sparse(int pos) const {
+        if constexpr (Batch) return a.pos >= INDEX_K || pos >= INDEX_K;
+        else return a.pos+T > INDEX_K;
+    }
+
     // Qwen4-style split-K flash attention (order::decode_attention = kind::flash_f16).
-    // Shared by m5_cycle (T=1), m5_verify<2> (T=2), and m5_draft (T=1), for both sparse
-    // (2048 selected keys in ascending order) and dense (<= 2048 keys).
-    // Split count and per-split tile range depend ONLY on row t's position (never on T
-    // or gridDim.x), so every verify row is bit-identical to the 1-token decode step.
-    // Combine fuses Q8_0 packing of b.heads into b.input and overlaps kv<true> restore.
-    __device__ __forceinline__ void attention(const ref_layer & l, int layer) {
+    // Each row cuts its own list of keys into the same splits as solo.
+    // T and gridDim.x only assign those splits to blocks. Sparse rows
+    // keep the 2048 selected keys in ascending position order.
+    // Combine fuses Q8_0 packing of b.heads into b.input and overlaps the verifier's kv<true> restore.
+    template<bool Batch>
+    __device__ __forceinline__ void attention(const ref_layer & l, int layer, const ref_layer * second, int pos) {
+        static_assert(!Batch || KV_NC > 1);
         static_assert(order::decode_attention == order::kind::flash_f16);
         static_assert(HD == 256 && CYCLE_THREADS == 256 && MQ % FLASH_Q == 0);
         constexpr float SC = 0.0625f * 1.4426950408889634f; // (1/sqrt(256)) * log2(e)
@@ -1066,10 +1080,14 @@ struct cycle_grid {
         int total_tasks = 0, owned[T] = {};
         // With a split cache, list this card's share of each selection.
         // Splits cut that list, so they depend on the row alone.
-        if constexpr (KV_NC > 1) if (a.pos+T > INDEX_K) {
+        auto position = [&](int t) {
+            if constexpr (Batch) return t ? pos : a.pos;
+            else return a.pos+t;
+        };
+        if constexpr (KV_NC > 1) if (any_sparse<Batch>(pos)) {
             int * waves = reinterpret_cast<int *>(fl.buf);
             #pragma unroll
-            for (int t = 0; t < T; ++t) if (a.pos+t+1 > INDEX_K) {
+            for (int t = 0; t < T; ++t) if (position(t)+1 > INDEX_K) {
                 __syncthreads();
                 const kv_scan scan(l.cache, selection(t), tx);
                 if (!(tx%WAVE)) waves[tx/WAVE] = scan.total;
@@ -1087,7 +1105,7 @@ struct cycle_grid {
         }
         #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const int n = a.pos + t + 1;
+            const int n = position(t) + 1;
             sparse_r[t] = n > INDEX_K;
             count_r[t] = KV_NC > 1 ? (sparse_r[t] ? owned[t] : l.cache.owned(n)) : sparse_r[t] ? INDEX_K : n;
             ntiles_r[t] = (count_r[t] + FLASH_TP - 1) / FLASH_TP;
@@ -1111,9 +1129,13 @@ struct cycle_grid {
             float ac[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
             uint4 r0, r1, r2, r3;
+            // The rank and planes are shared. Only the page map differs.
             auto place = [&](int ki) {
-                if constexpr (KV_NC > 1) return l.cache.row(sparse ? sel[fl.own[t][ki]] : l.cache.nth(ki));
-                else return l.cache.phys(sparse ? sel[ki] : ki);
+                if constexpr (KV_NC > 1) {
+                    const int id = sparse ? sel[fl.own[t][ki]] : l.cache.nth(ki);
+                    if constexpr (Batch) if (t) return second->cache.row(id);
+                    return l.cache.row(id);
+                } else return l.cache.phys(sparse ? sel[ki] : ki);
             };
             auto load_k = [&](int tl) {
                 const int kp = tx >> 3, kc = tx & 7;
@@ -1258,7 +1280,8 @@ struct cycle_grid {
             }
             __syncthreads();
         }
-        bar(phase::mqa, uint64_t(T) * uint64_t(count_r[0]) * uint64_t(2 * HD * 2) +
+        const uint64_t keys = Batch ? uint64_t(count_r[0]) + count_r[1] : uint64_t(T) * count_r[0];
+        bar(phase::mqa, keys * uint64_t(2 * HD * 2) +
                         uint64_t(total_tasks) * uint64_t(FLASH_Q * FLASH_PART_STRIDE) * 4ull);
         // Sum the splits in ascending order, without normalization. Leaves
         // [1/L, maximum, L] after the weights.
@@ -1330,7 +1353,7 @@ struct cycle_grid {
             }
             if (u + gridDim.x < KV_NC*units) __syncthreads();
         }
-        if constexpr (T > 1) kv<true>(l, layer);
+        if constexpr (T > 1 && !Batch) kv<true>(l, layer);
         bar(phase::mqa, early_latent(l, KV_NC * units) + uint64_t(total_tasks) * uint64_t(FLASH_Q * FLASH_PART_STRIDE) * 4ull +
                         uint64_t(T * LOCAL_Q * HD) * 5ull);
     }
@@ -1364,9 +1387,12 @@ struct cycle_grid {
         }
     }
 
-    __device__ __forceinline__ void mqa(const ref_layer & l, int layer) {
+    template<bool Batch = false>
+    __device__ __forceinline__ void mqa(const ref_layer & l, int layer, const ref_layer * second = nullptr, int pos = 0) {
         auto & b = *p.b;
-        const bool sparse = a.pos+T > INDEX_K;
+        // Project both index queries if either row needs one. A dense
+        // row skips the scan and never reads its selection.
+        const bool sparse = any_sparse<Batch>(pos);
         // index_proj reads xn directly. Its independent dot products
         // run alongside the Q8 projections, before q_norm reuses input.
         const int blocks = gridDim.x - int(sparse);
@@ -1406,12 +1432,43 @@ struct cycle_grid {
         }
         bar(phase::mqa, early_router(l) +
                         uint64_t(T) * (uint64_t(MQ * HD * 6 + IDX_DIM * 8) + (sparse ? uint64_t(D * 9) : 0ull)));
-        kv<false>(l, layer);
+        if constexpr (Batch) {
+            // Both writes are final. No speculative backup or restore.
+            if (bx < T) {
+                const auto & cache = bx ? second->cache : l.cache;
+                const int at = bx ? pos : a.pos;
+                const auto & r = p.b[bx];
+                if (cache.owns(at)) {
+                    const int row = cache.row(at);
+                    cache.key[row][tx] = __float2half_rn(r.key[tx]);
+                    cache.value[row][tx] = __float2half_rn(r.value[tx]);
+                }
+                if (tx < IDX_DIM) cache.index[cache.phys(at)][tx] = __float2half_rn(r.index_key[tx]);
+            }
+        } else kv<false>(l, layer);
         if (sparse) project<D>(l.index_q, b.index_query);
         bar(phase::mqa, uint64_t(T) * uint64_t(2*HD + IDX_DIM) * 6ull +
                         (sparse ? q8_bytes(l.index_q.rows, D) : 0ull));
-        if (sparse) index(l);
-        attention(l, layer);
+        if constexpr (Batch) {
+            // Reuse the solo scan and score buffer. Keep both selections
+            // for the joint attention, even when only one scan splits.
+            #pragma unroll 1
+            for (int t = 0; t < T; ++t) {
+                cycle_args one = a;
+                one.pos = t ? pos : a.pos;
+                if (one.pos < INDEX_K) continue;
+                cycle_row row = p;
+                row.selected = selection(t);
+                row.b += t;
+                cycle_grid<1, Profile> g{one, row, reinterpret_cast<cycle_shared<1> &>(sh), generation, ticket};
+                // Keep lane and block arithmetic inside this loop, as at block entry.
+                asm volatile("" : "+v"(g.tx), "+s"(g.bx));
+                g.index(t ? *second : l);
+                generation = g.generation;
+                ticket = g.ticket;
+            }
+        } else if (sparse) index(l);
+        attention<Batch>(l, layer, second, pos);
     }
 
     // Select one expert at a time. Only the comparison includes the
@@ -1581,7 +1638,8 @@ struct cycle_grid {
         cycle_latent_up(sh.sm, l.latent_up, b.latent_part, tx, bx, blocks);
     }
 
-    __device__ __forceinline__ void block(int i) {
+    template<bool Batch = false>
+    __device__ __forceinline__ void block(int i, const ref_layer * second = nullptr, int pos = 0) {
         tx = threadIdx.x;
         bx = blockIdx.x;
         asm volatile("" : "+v"(tx), "+s"(bx));
@@ -1592,8 +1650,11 @@ struct cycle_grid {
             hc_read_row(bx%T, l.shortcut, l.pre_exp_norm, b.routed, true, nullptr, true, bx/T-stripes);
         read(l.attn.read, l.attn.norm, b.xn, phase::dense, true, false,
              l.shortcut ? uint64_t(T) * uint64_t(HC * D * 4 + D * 12) : 0ull);
-        if (l.state) gdp(l);
-        else mqa(l, i);
+        // Keep lane offsets and the FFN input address out of the mixer
+        // live range. The pair spills at 128 VGPRs if it carries them.
+        if constexpr (Batch) asm volatile("" : "+v"(tx));
+        if (l.state) gdp<Batch>(l, second);
+        else mqa<Batch>(l, i, second, pos);
         const bool merge_routed = l.ffn.read && l.shortcut;
         if (T == 1 || !merge_routed) {
             if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
@@ -1605,7 +1666,7 @@ struct cycle_grid {
         if (merge_routed) routed_tail(l);
 
         if (l.ffn.read) {
-            read(l.ffn.read, l.ffn.norm, b.xn, phase::dense, true, false,
+            read(l.ffn.read, l.ffn.norm, Batch ? p.b->xn : b.xn, phase::dense, true, false,
                  merge_routed ? q8_bytes(l.latent_up.rows, LOCAL_LATENT) + uint64_t(T * (LATENT + D)) * 4ull : 0ull,
                  merge_routed);
             project<D>(l.up, b.ff);
@@ -1619,7 +1680,7 @@ struct cycle_grid {
         }
         // The arena reserves NL+1 cycle rows. The next HC read has
         // a barrier before any stream can change, even at the head.
-        if (a.trace) for (int t = 0; t < T; ++t) {
+        if (!Batch && a.trace) for (int t = 0; t < T; ++t) {
             float * dst = T > 1 ? verify.trace+(t*NL+i)*HC*D : p.b[i+1].streams;
             for (int j = tid(); j < HC*D; j += size()) dst[j] = p.b[t].streams[j];
             if constexpr (T == 1) {
@@ -1818,7 +1879,8 @@ struct cycle_check {
         ref_check(hipMemset(rows+dst, 0xff, sizeof(T)), "MSCHK invalidate new KV row");
         return data;
     }
-    void compare(int i, int c, const char * name, const void * device, const void * ref, size_t n) const {
+    void compare(int i, int c, const char * name, const void * device, const void * ref, size_t n,
+                 bool batch = false) const {
         const auto data = read(device, n);
         auto * expected = static_cast<const unsigned char *>(ref);
         auto diff = std::mismatch(data.begin(), data.end(), expected);
@@ -1826,7 +1888,8 @@ struct cycle_check {
             const auto offset = diff.first-data.begin();
             throw std::runtime_error("MSCHK pos " + std::to_string(pos) + " block " + std::to_string(i) +
                 " rank " + std::to_string(c) + " " + name + " byte " + std::to_string(offset) +
-                " R1=" + std::to_string(*diff.second) + " cycle=" + std::to_string(*diff.first));
+                (batch ? " solo=" : " R1=") + std::to_string(*diff.second) +
+                (batch ? " batch=" : " cycle=") + std::to_string(*diff.first));
         }
     }
 

@@ -1,15 +1,15 @@
 # Concurrent serving
 
 An agent and its subagents send several requests at once. quartz serves them together on
-Qwen3.8, Inkling and Qwen4:
+Qwen3.8, Inkling, Qwen4 and NemoChonk.
 
 - **Continuous batching.** Requests that are decoding share one verify round: 2-3 on
   Qwen3.8, up to 8 on Inkling, up to 8 on Qwen4. A new request joins a running batch
   between its rounds, and its prefill runs in pieces between those rounds, so the running
   streams keep decoding. Image requests batch too.
+- **NemoChonk** pairs two greedy text requests on two cards. The pair stays fixed.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
-  turns, so its next turn does not prefill again. NemoChonk has the store but no batching:
-  its requests run one at a time.
+  turns, so its next turn does not prefill again.
 - **No time slices.** Requests run FIFO: a request keeps running until it ends. With all
   batch slots busy, a new request waits for one to free.
 
@@ -37,7 +37,7 @@ committed, a snapshot taken). It goes back to the front of the queue and continu
 continuation: its prompt plus every token it has emitted, and the rest of its
 `max_tokens`. The sequence store binds the parked sequence, so only the last row is
 computed again. The client sees one uninterrupted answer, and the stats are summed. An
-arch opts in with `supports_yield()`; the three models stop from every decode loop and
+arch opts in with `supports_yield()`. Qwen3.8, Inkling and Qwen4 stop from every decode loop and
 between prefill chunks, image requests included (the continuation rebuilds the image rows
 and RoPE positions; an image row is keyed by its image's content).
 
@@ -48,7 +48,7 @@ stays on MTP for the rest of the request. In a DFlash2 stretch the request first
 a switch to MTP would (pending rows committed, MTP rows caught up), and the continuation
 computes only the last row again.
 
-A batch runs as a step loop: no clock ends it. Between rounds it takes
+A continuous batch runs until its streams leave. Between rounds it takes
 queued batchable requests while it has free slots, and runs queued exclusive work (an image
 encode) without ending. When one stream is left, it **continues alone from its batch slot**:
 the slot's pages and state become the live sequence on the cards, with no trip through host
@@ -101,7 +101,7 @@ The scheduler hands 2 or more requests (up to the arch's `max_batch()`) to the a
 **batch**. Its driver is model agnostic (`core/batch.h`): each request enters through the
 arch's own generate, which restores its sequence (or prefills it) and stops before
 decoding; a round runs every stream; a stream that ends leaves at once, parked, and its
-request completes; queued batchable requests join between rounds while slots are free.
+request completes. Continuous batches take joiners between rounds while slots are free.
 Requests that continue enter before new ones, so they are already decoding when a new
 prompt prefills.
 
@@ -113,7 +113,7 @@ about 700 t/s). A single running stream decodes there too. A stream that ends du
 enter completes at once; its sequence is parked after the enter. The pieces cost the
 joiner some prefill speed (about 1.25x its prefill time at 1024 rows on Qwen4).
 
-Image requests batch like text ones on the three models. A batch slot keeps its request's
+On Qwen3.8, Inkling and Qwen4, image requests batch like text ones. A slot keeps its request's
 image RoPE shift (and on Qwen4 the prompt rows' (t, y, x) positions, which the decode's QSA
 pools read), and every row of the batched verify ropes at its own request's shift. Each
 stream emits with the solo rules (`max_tokens`, stop ids, a refused callback). The arch
@@ -230,6 +230,26 @@ is loaded. The round takes any stream count, one included.
    The last stream continues alone from its slot; it decodes on MTP until its drafter
    context holds `QZ_Q4SW_MIN_CTX` rows, then returns to DFlash2.
 
+### NemoChonk
+
+`arch/mistral5/m5_batch.h`. On two cards, with the sequence store and page pool on,
+two greedy text requests share a decode step. Each prefill gives the first token.
+The first request moves into the mid-chunk snapshot buffers and decodes one token
+before each piece of the second prefill (`QZ_M5_PF_SUB`, 1024 rows). Chunk ends and
+their snapshots stay in place. Once the first stream ends, the rest of the prefill
+runs in whole chunks.
+
+The two rows share projections, experts and the output head. Each updates its own
+GDP state and conv history. Sparse rows scan their histories one at a time. Both
+rows run attention together through their own page tables and join heads in one
+exchange, even when only one row is sparse.
+
+With MTP on, a pair skips drafting. Each step fills both NextN rows so the last stream
+can resume from its decode-end snapshot and draft again. `QZ_M5_MSCHK=1` runs both
+steps solo first and checks the pair's logits, state, history and new cache rows byte
+for byte. During the second prefill it checks that each decode step leaves the
+prefill state and page table unchanged. `QZ_SCHED_BATCH=0` runs requests one at a time.
+
 ### Output
 
 On Qwen3.8 each row of the multi-stream verify does the same arithmetic, in the same order, as the
@@ -322,4 +342,7 @@ hand-off and finished request ([configuration](configuration.md#log)).
 - Qwen3.8's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.
-- NemoChonk does not batch: concurrent requests wait their turn.
+- On NemoChonk, images, sampled requests and all requests on four cards run alone.
+  A third request waits for the pair to finish its batch. Only the first request
+  can take a mid-chunk snapshot. If the older stream runs out of KV pages,
+  it can wait until the younger one finishes decoding alone.

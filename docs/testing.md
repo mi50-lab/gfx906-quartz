@@ -116,9 +116,14 @@ from the fastest check:
 - `python3 tests/mistral5/image_pause.py MODEL --save FILE` records a few answers without images;
   `MODEL --against FILE --mmproj PROJECTOR IMAGE...` repeats them with images encoded in the
   middle of an answer and of a long prompt. The tokens must be the same.
-- `QZ_M5_MSCHK=1` replays every decode step on the reference path and compares it bit for
-  bit; `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE` and `QZ_M5_MOE_MODE` set to `check` do it for
+- `QZ_M5_MSCHK=1` compares solo decode steps bit for bit with the reference path.
+  `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE` and `QZ_M5_MOE_MODE` set to `check` do it for
   prefill ([configuration](configuration.md#testing-and-logs)).
+- `python3 tests/python/m5_batch_check.py MODEL` compares a pair on two cards with
+  solo runs by greedy token ID. Repeat with `QZ_M5_MTP=0`.
+  Run with `QZ_M5_MSCHK=1 QZ_M5_PF_SUB=64`
+  to check each paired row against a solo step and verify that decoding between
+  pieces of the second prompt preserves its state and page table.
 - `tests/mistral5/quality.py` is for a change that alters the arithmetic: it compares logits
   with a saved reference build on fixed tokens.
 
@@ -126,9 +131,9 @@ The comparison with llama.cpp is in [tests/mistral5](../tests/mistral5/README.md
 
 ## Concurrent requests
 
-Send the prompts concurrently (each from its own client): they batch, a new one
-joining the running ones between rounds. To get a solo reference, send the same
-prompts again one after the other, each once the previous has finished. A
+Send the prompts concurrently, each from its own client. On [NemoChonk](#nemochonk)
+two text requests form a fixed pair. The other models take new requests between
+rounds. For a solo reference, send the same prompts one at a time. On Qwen3.8 a
 batched greedy stream gives exactly the tokens of a solo run on the DSpine
 verify, so start the server with `QZ_NO_SWITCH=1`: with the switch, solo decode
 can also run on the MTP cycle, which may take the other token at a near tie.

@@ -34,6 +34,20 @@ struct context final : qz_ctx {
                     qz_stats & st, sampling * draws);
     bool keyed_sampling() const override { return true; }
     bool supports_yield() const override { return seq.on; }
+#if QZ_NC == 2
+    qz_bstream * paired = nullptr;  // the first request holds the mid-chunk buffers
+    bool prefill_tick(int pos);
+    bool batching = false;  // the two slots are fixed until the batch returns
+    int first_token = -1;
+    // The pair polls on the default stream, shared by virtual ranks.
+    int max_batch() const override { return qz_virt == 1 && seq.on && seq.npg ? 2 : 1; }
+    bool batchable(const qz_req & r) const override {
+        return !batching && max_batch() == 2 && r.greedy && !r.n_images && !r.prompt.empty() &&
+               r.max_new > 0 && r.max_new <= std::min(max_ctx(), seq.npg*PAGE)-r.n_prompt &&
+               !qz_env_str("QZ_M5_FORCE_TOKENS") && !qz_env_str("QZ_M5_MTP_TAP");
+    }
+    void decode_batch(qz_req * const * rs, int n) override;
+#endif
     void kv_stats(int & resident, int & total) const override {
         resident = seq.resident_rows();
         total = max_ctx();
@@ -124,11 +138,17 @@ struct context final : qz_ctx {
             int32_t next = prompt_rows(ids.data(), keys, n_prompt, max_new, st, draws.get());
             decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
-            if (aborted) return finish(2);
+            if (aborted || (enter_abort && *enter_abort)) return finish(2);
             if (next < 0) {
                 res.yielded = yield_flag.load();
                 return finish(res.yielded ? 5 : -1);
             }
+#if QZ_NC == 2
+            if (enter_abort) {
+                first_token = next;
+                return finish(0);
+            }
+#endif
             if (max_new > 1) {
                 qz_stamp(stderr);
                 fprintf(stderr, "#%d prompt %d, %d cached, %.1f s, %.0f t/s -> decode (%s)\n",
@@ -251,6 +271,9 @@ struct context final : qz_ctx {
     }
 };
 #include "m5_session.h"
+#if QZ_NC == 2
+#include "m5_batch.h"
+#endif
 } // namespace m5
 
 qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {

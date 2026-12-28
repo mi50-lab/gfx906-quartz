@@ -1124,6 +1124,15 @@
     "spills": 0,
     "vgpr": 71
   },
+  "_ZN2m58m5_batchENS_10cycle_argsEPNS_13batch_storageEii": {
+    "lds": 29624,
+    "name": "m5::m5_batch(m5::cycle_args, m5::batch_storage*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 128
+  },
   "_ZN2m58m5_cycleENS_10cycle_argsE": {
     "lds": 25480,
     "name": "m5::m5_cycle(m5::cycle_args)",
