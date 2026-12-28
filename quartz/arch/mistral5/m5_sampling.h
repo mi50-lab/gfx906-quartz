@@ -117,16 +117,29 @@ struct sampling {
         return reinterpret_cast<float2 *>(k.index_ids);
     }
 
+    // Queue every row on both cards before reading any of them back.
+    struct topk_row {
+        const float * logits[QZ_NC];
+        float2 * out[QZ_NC];
+
+        void launch(int c, const float * src, float2 * dst) {
+            logits[c] = src;
+            out[c] = dst;
+            m5_topk_rows<<<QZ_TOPK_NB, TOPK_THREADS>>>(src, c*LOCAL_VOCAB, dst);
+            ref_check(hipGetLastError(), "sample top-k");
+        }
+    };
+
     // MSCHK oracle. Sort the full vocabulary on the host independently
     // of the radix selection. Feed its top 64 to core in a padded row.
-    static int reference(ref_engine & e, qz_sampler & s, int pos, bool proposal = false, int row = 0) {
+    static int reference(ref_engine & e, qz_sampler & s, int pos, const topk_row * row = nullptr) {
         std::vector<std::pair<float,int>> all;
         all.reserve(VOCAB);
         std::vector<float> logits(LOCAL_VOCAB);
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
-            const float * src = proposal ? k.draft_logits : k.logits + row*LOCAL_VOCAB;
+            const float * src = row ? row->logits[c] : k.logits;
             ref_check(hipMemcpy(logits.data(), src, LOCAL_VOCAB*sizeof(float), hipMemcpyDeviceToHost), "MSCHK head");
             for (int i = 0; i < LOCAL_VOCAB; ++i) all.emplace_back(logits[i], c*LOCAL_VOCAB+i);
         }
@@ -147,25 +160,29 @@ struct sampling {
     // pos is the absolute index of the token being drawn, including
     // the restored prefix. row selects a target logit plane, not a key.
     int pick(ref_engine & e, int pos, bool proposal = false, int row = 0) {
-        auto & s = proposal ? draft : target;
+        topk_row r;
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             const float * src = proposal ? k.draft_logits : k.logits + row*LOCAL_VOCAB;
-            m5_topk_rows<<<QZ_TOPK_NB, TOPK_THREADS>>>(src, c*LOCAL_VOCAB, candidates(k));
-            ref_check(hipGetLastError(), "sample top-k");
+            r.launch(c, src, candidates(k));
         }
+        return finish(e, pos, r, proposal);
+    }
+
+    int finish(ref_engine & e, int pos, const topk_row & row, bool proposal = false) {
+        auto & s = proposal ? draft : target;
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             s.tk[c].resize(count);
-            ref_check(hipMemcpy(s.tk[c].data(), candidates(k), count*sizeof(float2), hipMemcpyDeviceToHost),
+            ref_check(hipMemcpy(s.tk[c].data(), row.out[c], count*sizeof(float2), hipMemcpyDeviceToHost),
                       "sample candidates");
         }
         s.key0 = pos;
         if (!check) return s.sample_row(0);
         auto oracle = s;
-        const int want = reference(e, oracle, pos, proposal, row);
+        const int want = reference(e, oracle, pos, &row);
         const int id = s.sample_row(0);
         if (s.cand != oracle.cand || id != want)
             throw std::runtime_error("MSCHK top-k or sample mismatch at " + std::to_string(pos));

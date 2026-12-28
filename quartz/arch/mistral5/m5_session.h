@@ -166,8 +166,7 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
     bool mapped = false, staged = false;
     int carry = 0, next = -1;
     auto interrupted = [&] { return aborted || yield_flag.load(); };
-    auto run = [&](int a, int b, bool last, bool stage, int mid) {
-        map_rows(mapped, a);
+    auto piece = [&](int a, int b, bool last, bool stage, int mid) {
         // A decode-end claim is the emitted token that was never fed.
         // Recompute it with the sequential cycle, including when a new
         // user message follows it. The next WY group starts after it.
@@ -192,6 +191,10 @@ inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64
             carry = (carry+b-a-int(stage))%WY;
         }
         if (!last || stage) set_carry(carry);
+    };
+    auto run = [&](int a, int b, bool last, bool stage, int mid) {
+        map_rows(mapped, a);
+        piece(a, b, last, stage, mid);
     };
     qz_pcache::hooks h;
     h.reset = [&] { e.reset(); };
