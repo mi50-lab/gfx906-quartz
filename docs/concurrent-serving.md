@@ -7,7 +7,7 @@ Qwen3.8, Inkling, Qwen4 and NemoChonk.
   Qwen3.8, up to 8 on Inkling, up to 8 on Qwen4. A new request joins a running batch
   between its rounds, and its prefill runs in pieces between those rounds, so the running
   streams keep decoding. Image requests batch too.
-- **NemoChonk** pairs two greedy text requests on two cards. The pair stays fixed.
+- **NemoChonk** pairs two text requests on two cards. The pair stays fixed.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
   turns, so its next turn does not prefill again.
 - **No time slices.** Requests run FIFO: a request keeps running until it ends. With all
@@ -233,7 +233,8 @@ is loaded. The round takes any stream count, one included.
 ### NemoChonk
 
 `arch/mistral5/m5_batch.h`. On two cards, with the sequence store and page pool on,
-two greedy text requests share a decode step. Each prefill gives the first token.
+two text requests share a decode step. Greedy streams and streams with a supported
+sampler chain can mix. Each prefill picks its stream's first token.
 The first request moves into the mid-chunk snapshot buffers and decodes one token
 before each piece of the second prefill (`QZ_M5_PF_SUB`, 1024 rows). Chunk ends and
 their snapshots stay in place. Once the first stream ends, the rest of the prefill
@@ -244,10 +245,17 @@ GDP state and conv history. Sparse rows scan their histories one at a time. Both
 rows run attention together through their own page tables and join heads in one
 exchange, even when only one row is sparse.
 
+Greedy rows keep the cards' winner. Each sampled row uses its own top-k candidates,
+chain and seed. Both cards select candidates for all sampled rows before the host
+reads any back. As in solo decode, the key uses the absolute position of the token
+being picked. A request keeps its seed across yields, including one the server
+chose when the client supplied none.
+
 With MTP on, a pair skips drafting. Each step fills both NextN rows so the last stream
 can resume from its decode-end snapshot and draft again. `QZ_M5_MSCHK=1` runs both
 steps solo first and checks the pair's logits, state, history and new cache rows byte
-for byte. During the second prefill it checks that each decode step leaves the
+for byte. It checks each sampled row's candidates and pick against the full logits.
+During the second prefill it checks that each decode step leaves the
 prefill state and page table unchanged. `QZ_SCHED_BATCH=0` runs requests one at a time.
 
 ### Output
@@ -329,6 +337,7 @@ where drafts are accepted; essays accept few drafts, so they gain little.
 
 `QZ_SCHED_LOG=1` prints one `qz_sched:` line per prefill, stop for a joiner, resume, batch,
 hand-off and finished request ([configuration](configuration.md#log)).
+NemoChonk labels the batch `mistral5 greedy`, `mistral5 1 sampled` or `mistral5 2 sampled`.
 
 ## Limits
 
@@ -338,11 +347,12 @@ hand-off and finished request ([configuration](configuration.md#log)).
   at its last position, so its resume recomputes a few hundred rows.
 - On Qwen3.8 and Inkling a sampled request with a seed repeats when it runs the same way,
   but its draws depend on where it moved between solo and a batch and on its drafts. On
-  Qwen4 it repeats anywhere (keyed sampling).
+  Qwen4 it repeats anywhere (keyed sampling). NemoChonk keys its draws by token position
+  too, so a pair gets the same draws as solo.
 - Qwen3.8's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.
-- On NemoChonk, images, sampled requests and all requests on four cards run alone.
+- On NemoChonk, image requests and all requests on four cards run alone.
   A third request waits for the pair to finish its batch. Only the first request
   can take a mid-chunk snapshot. If the older stream runs out of KV pages,
   it can wait until the younger one finishes decoding alone.

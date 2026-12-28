@@ -118,8 +118,8 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 <img src="docs/images/bench/qwen4-35b-a3b-batch.png" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: nine Pi agent sessions at once, prompt processing, aggregate decode over all streams, concurrent streams and context per request" width="880">
 
 Qwen3.8, Inkling and Qwen4 can draft tokens in a batch.
-[NemoChonk](docs/concurrent-serving.md#nemochonk) pairs two greedy text requests
-without drafting. Each gets one token per step.
+[NemoChonk](docs/concurrent-serving.md#nemochonk) pairs two text requests
+without drafting. Each gets one token per step, greedy or sampled.
 
 | | Qwen3.8 | Inkling | Qwen4 |
 |:---|:---|:---|:---|
@@ -162,7 +162,7 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 | **Prefix cache and sessions** | Recurrent-state checkpoints at chunk ends, message starts and answer ends in pinned host memory; K/V in 64-row pages; a displaced conversation parks and resumes exactly |
 | **Chat** | The GGUF's template, `[THINK]` reasoning (`reasoning_effort` low / high / max) and `[TOOL_CALLS]` tool calls |
 | **Images** | With `--mmproj`, the Pixtral encoder runs on two or four cards. It streams weights from host RAM and reuses the prompt workspace. Images keep their size up to 1540 pixels on the longest side (`QZ_IMG_MAX_TOKENS` sets a lower limit). On two cards, encoding takes about 0.5 s for 640x488, 1.0 s for 900x600 and 7 s for 1540x1540 (431, 747 and 3,079 tokens). A CPU encoder is the fallback (`make mtmd`) |
-| **Batched decode** | On two cards, two greedy text requests can share decode steps. A third waits for the pair to finish batching. Four cards (`make tp4`) are checked on emulated cards only |
+| **Batched decode** | On two cards, two text requests can share decode steps, greedy or sampled. A third waits for the pair to finish batching. Four cards (`make tp4`) are checked on emulated cards only |
 
 Speeds in one Pi coding session on 2x MI50 at 178 W (40 requests, sampled, MTP on, 4096-token
 chunks), by the context each request reached:

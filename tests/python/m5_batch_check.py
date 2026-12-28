@@ -18,10 +18,10 @@ def generate(args):
 
     engine = q.Engine(args.lib, args.model, 8192)
     results = {}
-    for mode in ("greedy",):
+    for mode in ("greedy", "seeded"):
         prompts = [engine.tokenize(f"{mode} {topic}. " + (topic + " ") * 400 + "Write a story.\n")
                    for topic in ("garden", "train")]
-        limits = (32, 64)
+        limits = (32, 64) if mode == "greedy" else (64, 32)
         ids, requests, handles = [[], []], [], [0, 0]
 
         def submit(j):
@@ -29,6 +29,10 @@ def generate(args):
             req = q.QzReqC()
             req.prompt = (ctypes.c_int32 * len(prompt))(*prompt)
             req.n_prompt, req.max_new = len(prompt), limits[j]
+            if mode == "seeded":
+                smp = q.QzSampling(.7, 32, .9, .02, 1, 234 + j, 4)
+                smp.order[:4] = [2, 3, 4, 7]
+                req.smp = ctypes.pointer(smp)
 
             def emit(_, tokens, n):
                 ids[j].extend(tokens[:n])
@@ -61,7 +65,7 @@ def compare(args, tmp):
         sys.stderr.write(proc.stderr)
         proc.check_returncode()
         batches = re.findall(r"batch S=2 \(mistral5 .*?, (\d+) rounds \((\d+) in enters\)", proc.stderr)
-        if len(batches) != int(flag) or any(int(r) <= int(t) for r, t in batches):
+        if len(batches) != 2 * int(flag) or any(int(r) <= int(t) for r, t in batches):
             raise AssertionError(f"batch={flag}: unexpected rounds {batches}")
         runs.append(json.loads(out.read_text()))
     for mode, expected in runs[0].items():

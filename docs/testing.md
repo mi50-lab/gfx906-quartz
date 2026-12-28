@@ -120,7 +120,7 @@ from the fastest check:
   `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE` and `QZ_M5_MOE_MODE` set to `check` do it for
   prefill ([configuration](configuration.md#testing-and-logs)).
 - `python3 tests/python/m5_batch_check.py MODEL` compares a pair on two cards with
-  solo runs by greedy token ID. Repeat with `QZ_M5_MTP=0`.
+  solo runs, including greedy and seeded token IDs. Repeat with `QZ_M5_MTP=0`.
   Run with `QZ_M5_MSCHK=1 QZ_M5_PF_SUB=64`
   to check each paired row against a solo step and verify that decoding between
   pieces of the second prompt preserves its state and page table.

@@ -12,6 +12,7 @@ struct batch_storage {
     cycle_control control[2];
     verify_suffix suffix;
     alignas(16) float hidden[D], next[2*D], logits[2*LOCAL_VOCAB];
+    float2 candidates[2][sampling::count];
 };
 static_assert(sizeof(batch_storage) <= GDP_LAYERS*sizeof(gdp_tail));
 // A tick uses one untraced cycle row. Even the smallest prefill
@@ -89,11 +90,14 @@ struct batch_stream : qz_bstream {
 struct batch_step {
     ref_engine & e;
     batch_stream * b[2]{}; // live, staged
+    std::unique_ptr<sampling> draws[2]{};
     int blocks[QZ_NC]{};
 
     void run(int32_t * picks, int solo = -1) {
         const bool pair = solo < 0;
         const int first = pair ? 0 : solo, end = pair ? 2 : solo+1;
+        const bool all_sampled = draws[first] && (!pair || draws[1]);
+        sampling::topk_row rows[2];
         // Both rows join heads together. Only the index merges are per chat.
         unsigned sends = TARGET_SENDS;
         for (int t = first; t < end; ++t) if (index_split(b[t]->pos)) sends += MQA_LAYERS;
@@ -101,7 +105,7 @@ struct batch_step {
             auto & k = e.card[c];
             k.on();
             auto * s = batch_view(k);
-            auto a = cycle_arguments(e, c, b[first]->anchor, b[first]->pos, false, false);
+            auto a = cycle_arguments(e, c, b[first]->anchor, b[first]->pos, false, all_sampled);
             a.control = s->control;
             a.row.logits = s->logits;
             if (pair) {
@@ -111,6 +115,11 @@ struct batch_step {
                 m5_cycle<<<k.cycle_blocks,CYCLE_THREADS>>>(a);
             }
             ref_check(hipGetLastError(), "batch cycle");
+            // A tick or a solo check always writes logit row zero.
+            for (int t = first; t < end; ++t) if (draws[t]) {
+                const int row = t-first;
+                rows[t].launch(c, s->logits+row*LOCAL_VOCAB, s->candidates[row]);
+            }
         }
         e.link.ticket += sends;
         cycle_control out[QZ_NC][2];
@@ -121,15 +130,15 @@ struct batch_step {
             ref_check(hipMemcpy(out[c], s->control, sizeof(out[c]), hipMemcpyDeviceToHost), "batch results");
             for (int t = first; t < end; ++t) {
                 const auto & r = out[c][t-first].result;
-                const bool bad_winner = unsigned(r.winner.id) >= VOCAB ||
-                    memcmp(&r.winner, &out[0][t-first].result.winner, sizeof(ref_choice));
+                const bool bad_winner = !draws[t] && (unsigned(r.winner.id) >= VOCAB ||
+                    memcmp(&r.winner, &out[0][t-first].result.winner, sizeof(ref_choice)));
                 if (r.error[1] || r.ticket != e.link.ticket || r.barriers >= BARRIER_STRIDE || bad_winner)
                     throw std::runtime_error("invalid batch exchange or winner on card " + std::to_string(c) +
                                              " row " + std::to_string(t));
             }
         }
         for (int t = first; t < end; ++t)
-            picks[t] = out[0][t-first].result.winner.id;
+            picks[t] = draws[t] ? draws[t]->finish(e, b[t]->pos+1, rows[t]) : out[0][t-first].result.winner.id;
         if (!e.mtp) return;
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
@@ -278,12 +287,15 @@ inline void context::decode_batch(qz_req * const * rs, int n) {
         }
         if (full) return false;
         if (paired && paired->end) batch_tick(); // complete a stream that ended on its first pick
-        r.rc = qz_batch_generate(this, r, r.st);
+        // Our prefill picks the first token, even on a resume. Use the
+        // scheduler's generate callback to pass the request's sampler.
+        r.rc = sched.generate(r);
         if (r.rc || r.st.stop) { b.stop = r.st.stop; return false; }
         b.n_cached = r.st.n_cached;
         b.pos = r.n_prompt;
         b.anchor = first_token;
         b.staged = j == 0;
+        step.draws[b.staged] = std::move(first_draws);
         b.tab = seq.tab;
         for (int p : b.tab) if (p >= 0) { ++seq.ref[p]; ++held; }
         if (b.staged) for (auto & k : e.card) {
@@ -400,7 +412,10 @@ inline void context::decode_batch(qz_req * const * rs, int n) {
         b.tab.clear();
     };
     ops.restore = [] {};
-    ops.tag = [] { return "mistral5 greedy"; };
+    ops.tag = [&] {
+        const int sampled = (step.draws[0] != nullptr) + (step.draws[1] != nullptr);
+        return sampled ? "mistral5 " + std::to_string(sampled) + " sampled" : "mistral5 greedy";
+    };
     batching = true;
     try {
         qz_batch_run(this, rs, n, streams, ops, [&] { return aborted.load(); });

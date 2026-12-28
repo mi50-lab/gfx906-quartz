@@ -39,11 +39,14 @@ struct context final : qz_ctx {
     bool prefill_tick(int pos);
     bool batching = false;  // the two slots are fixed until the batch returns
     int first_token = -1;
+    std::unique_ptr<sampling> first_draws;
     // The pair polls on the default stream, shared by virtual ranks.
     int max_batch() const override { return qz_virt == 1 && seq.on && seq.npg ? 2 : 1; }
     bool batchable(const qz_req & r) const override {
-        return !batching && max_batch() == 2 && r.greedy && !r.n_images && !r.prompt.empty() &&
+        qz_sampling spec;
+        return !batching && max_batch() == 2 && !r.n_images && !r.prompt.empty() &&
                r.max_new > 0 && r.max_new <= std::min(max_ctx(), seq.npg*PAGE)-r.n_prompt &&
+               (r.greedy || qz_sampling_from_c(&r.smp, spec)) &&
                !qz_env_str("QZ_M5_FORCE_TOKENS") && !qz_env_str("QZ_M5_MTP_TAP");
     }
     void decode_batch(qz_req * const * rs, int n) override;
@@ -146,6 +149,7 @@ struct context final : qz_ctx {
 #if QZ_NC == 2
             if (enter_abort) {
                 first_token = next;
+                first_draws = std::move(draws);
                 return finish(0);
             }
 #endif

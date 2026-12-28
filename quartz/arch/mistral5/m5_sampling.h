@@ -98,11 +98,14 @@ m5_topk_rows(const float * logits, int id0, float2 * out) {
 }
 
 struct sampling {
+    // Both samplers point here, even after the prefill returns to the batch.
+    const qz_sampling spec;
     qz_sampler target, draft;
     const bool check;
     static constexpr int count = QZ_TOPK_NB * QZ_TOPK;
 
-    explicit sampling(const qz_sampling & spec) : check(qz_env_on("QZ_M5_MSCHK")) {
+    sampling(const sampling &) = delete;
+    explicit sampling(const qz_sampling & chain) : spec(chain), check(qz_env_on("QZ_M5_MSCHK")) {
         for (auto * s : {&target, &draft}) {
             s->set(&spec);
             s->keyed = true;
